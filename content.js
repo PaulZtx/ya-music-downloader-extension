@@ -7,6 +7,31 @@
 
   const { buttons: BUTTONS, selectors: SELECTORS, states: BUTTON_STATES } = buttonModule;
 
+  // --- Запросы через background service worker (обход CORS) ---
+  function fetchViaBackground(url, options = {}) {
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { type: 'YM_DL_FETCH', url, options },
+        response => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+          } else if (!response?.ok) {
+            reject(new Error(response?.error || 'Ошибка фонового запроса'));
+          } else {
+            resolve(response.data);
+          }
+        }
+      );
+    });
+  }
+
+  function base64ToBlob(base64, mimeType = 'audio/mpeg') {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: mimeType });
+  }
+
   // --- Скачивание по trackId ---
   async function downloadTrack(trackId, title, btn) {
     const origText = btn.textContent;
@@ -14,12 +39,12 @@
     btn.disabled = true;
 
     try {
-      // Шаг 1: получаем download-info
-      const infoRes = await fetch(`https://api.music.yandex.ru/tracks/${trackId}/download-info`, {
-        credentials: 'include'
-      });
-      if (!infoRes.ok) throw new Error(`download-info вернул ${infoRes.status}`);
-      const infoData = await infoRes.json();
+      // Шаг 1: получаем download-info (с куками авторизации)
+      const infoResult = await fetchViaBackground(
+        `https://api.music.yandex.ru/tracks/${trackId}/download-info`,
+        { withCredentials: true }
+      );
+      const infoData = JSON.parse(infoResult.text);
 
       // Берём лучшее качество MP3
       const variants = infoData.result || [];
@@ -31,8 +56,8 @@
       console.log('[YM-DL] Качество:', best.codec, best.bitrateInKbps + 'kbps');
 
       // Шаг 2: получаем XML с прямой ссылкой
-      const xmlRes = await fetch(best.downloadInfoUrl);
-      const xmlText = await xmlRes.text();
+      const xmlResult = await fetchViaBackground(best.downloadInfoUrl);
+      const xmlText = xmlResult.text;
       const parser = new DOMParser();
       const xml = parser.parseFromString(xmlText, 'text/xml');
 
@@ -45,12 +70,11 @@
 
       const directUrl = `https://${host}/get-mp3/${s}/${ts}${path}`;
 
-      // Шаг 3: скачиваем через blob
+      // Шаг 3: скачиваем аудио через background (CORS не блокирует)
       btn.textContent = BUTTON_STATES.downloading;
-      const audioRes = await fetch(directUrl);
-      if (!audioRes.ok) throw new Error(`Ошибка скачивания: ${audioRes.status}`);
+      const audioData = await fetchViaBackground(directUrl, { asBase64: true });
 
-      const blob = await audioRes.blob();
+      const blob = base64ToBlob(audioData.base64, audioData.contentType || 'audio/mpeg');
       console.log('[YM-DL] Скачано:', (blob.size / 1024 / 1024).toFixed(2), 'МБ');
 
       const a = document.createElement('a');
@@ -60,7 +84,7 @@
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(a.href);
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 
       btn.textContent = BUTTON_STATES.success;
       setTimeout(() => {
